@@ -43,6 +43,7 @@ namespace SoLoud
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
+#include <pthread.h>
 
 namespace SoLoud
 {
@@ -56,7 +57,35 @@ namespace SoLoud
         int channels;
         bool audioProcessingDone;
         Thread::ThreadHandle threadHandle;
+        // revate: Soloud::pause / resume. A paused device stops the PCM and parks the mixing thread on a
+        // condition (no mixing, no writes, no wakeups); resume signals it and the thread prepares the PCM again.
+        pthread_mutex_t pauseMutex;
+        pthread_cond_t pauseCond;
+        bool paused;
     };
+
+    static result alsaPause(Soloud *aSoloud)
+    {
+        ALSAData *data = static_cast<ALSAData*>(aSoloud->mBackendData);
+        if (0 == data || 0 == data->threadHandle)
+            return UNKNOWN_ERROR;
+        pthread_mutex_lock(&data->pauseMutex);
+        data->paused = true;
+        pthread_mutex_unlock(&data->pauseMutex);
+        return 0;
+    }
+
+    static result alsaResume(Soloud *aSoloud)
+    {
+        ALSAData *data = static_cast<ALSAData*>(aSoloud->mBackendData);
+        if (0 == data || 0 == data->threadHandle)
+            return UNKNOWN_ERROR;
+        pthread_mutex_lock(&data->pauseMutex);
+        data->paused = false;
+        pthread_cond_signal(&data->pauseCond);
+        pthread_mutex_unlock(&data->pauseMutex);
+        return 0;
+    }
 
 
     static void alsaThread(void *aParam)
@@ -65,6 +94,19 @@ namespace SoLoud
         ALSAData *data = static_cast<ALSAData*>(aParam);
         while (!data->audioProcessingDone) 
         {            
+            pthread_mutex_lock(&data->pauseMutex);
+            if (data->paused && !data->audioProcessingDone)
+            {
+                snd_pcm_drop(data->alsaDeviceHandle);
+                while (data->paused && !data->audioProcessingDone)
+                    pthread_cond_wait(&data->pauseCond, &data->pauseMutex);
+                pthread_mutex_unlock(&data->pauseMutex);
+                if (data->audioProcessingDone)
+                    break;
+                snd_pcm_prepare(data->alsaDeviceHandle);
+            }
+            else
+                pthread_mutex_unlock(&data->pauseMutex);
             data->soloud->mix(data->buffer, data->samples);            
             for (int i=0;i<data->samples*data->channels;++i)
             {
@@ -85,7 +127,10 @@ namespace SoLoud
             return;
         }
         ALSAData *data = static_cast<ALSAData*>(aSoloud->mBackendData);
+        pthread_mutex_lock(&data->pauseMutex);
         data->audioProcessingDone = true;
+        pthread_cond_signal(&data->pauseCond);
+        pthread_mutex_unlock(&data->pauseMutex);
         if (data->threadHandle)
         {
             Thread::wait(data->threadHandle);
@@ -101,6 +146,8 @@ namespace SoLoud
         {
             delete[] data->buffer;
         }
+        pthread_cond_destroy(&data->pauseCond);
+        pthread_mutex_destroy(&data->pauseMutex);
         delete data;
         aSoloud->mBackendData = 0;
     }
@@ -114,6 +161,8 @@ namespace SoLoud
         data->samples = aBuffer;
         data->channels = 2;
         data->soloud = aSoloud;
+        pthread_mutex_init(&data->pauseMutex, 0);
+        pthread_cond_init(&data->pauseCond, 0);
 
         int rc;
         snd_pcm_t *handle;
@@ -161,6 +210,8 @@ namespace SoLoud
         {
             return UNKNOWN_ERROR;
         }
+        aSoloud->mBackendPauseFunc = alsaPause;
+        aSoloud->mBackendResumeFunc = alsaResume;
         aSoloud->mBackendString = "ALSA";
         return 0;
     }
