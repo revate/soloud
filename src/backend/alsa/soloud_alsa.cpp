@@ -44,6 +44,7 @@ namespace SoLoud
 #include <unistd.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 
 namespace SoLoud
 {
@@ -62,6 +63,11 @@ namespace SoLoud
         pthread_mutex_t pauseMutex;
         pthread_cond_t pauseCond;
         bool paused;
+        // revate: the thread says when it has left its loop, so cleanup can wait for it with a bound (a PipeWire
+        // "default" PCM can block in prepare / write with no timeout); periodMs = one buffer of audio.
+        pthread_cond_t exitCond;
+        bool threadExited;
+        int periodMs;
     };
 
     static result alsaPause(Soloud *aSoloud)
@@ -94,30 +100,43 @@ namespace SoLoud
         ALSAData *data = static_cast<ALSAData*>(aParam);
         while (!data->audioProcessingDone) 
         {            
+            // drop and prepare run OUTSIDE pauseMutex: either can block in the PCM plugin, and pause / resume
+            // (the frame thread) must never wait behind them
             pthread_mutex_lock(&data->pauseMutex);
-            if (data->paused && !data->audioProcessingDone)
+            bool rest = data->paused && !data->audioProcessingDone;
+            pthread_mutex_unlock(&data->pauseMutex);
+            if (rest)
             {
                 snd_pcm_drop(data->alsaDeviceHandle);
+                pthread_mutex_lock(&data->pauseMutex);
                 while (data->paused && !data->audioProcessingDone)
                     pthread_cond_wait(&data->pauseCond, &data->pauseMutex);
                 pthread_mutex_unlock(&data->pauseMutex);
                 if (data->audioProcessingDone)
                     break;
-                snd_pcm_prepare(data->alsaDeviceHandle);
+                snd_pcm_prepare(data->alsaDeviceHandle);   // a failure shows as a write error below and is handled there
+                if (data->audioProcessingDone)   // cleanup gave up on a blocked prepare: the Soloud may be gone
+                    break;
             }
-            else
-                pthread_mutex_unlock(&data->pauseMutex);
             data->soloud->mix(data->buffer, data->samples);            
             for (int i=0;i<data->samples*data->channels;++i)
             {
                 data->sampleBuffer[i] = static_cast<short>(floor(data->buffer[i] 
                                                           * static_cast<float>(0x7fff)));
             }
-            if (snd_pcm_writei(data->alsaDeviceHandle, data->sampleBuffer, data->samples) == -EPIPE)
-                snd_pcm_prepare(data->alsaDeviceHandle);
-                
+            int rc = (int)snd_pcm_writei(data->alsaDeviceHandle, data->sampleBuffer, data->samples);
+            if (rc < 0 && snd_pcm_recover(data->alsaDeviceHandle, rc, 1) < 0)
+            {
+                // not an underrun / suspend (a failed prepare, the device or its server gone): try a prepare, and
+                // when that fails too wait one buffer of time, so the loop never spins and voices run at real time
+                if (snd_pcm_prepare(data->alsaDeviceHandle) < 0)
+                    Thread::sleep(data->periodMs);
+            }
         }
-        
+        pthread_mutex_lock(&data->pauseMutex);
+        data->threadExited = true;
+        pthread_cond_signal(&data->exitCond);
+        pthread_mutex_unlock(&data->pauseMutex);
     }
 
     static void alsaCleanup(Soloud *aSoloud)
@@ -130,6 +149,23 @@ namespace SoLoud
         pthread_mutex_lock(&data->pauseMutex);
         data->audioProcessingDone = true;
         pthread_cond_signal(&data->pauseCond);
+        if (data->threadHandle)
+        {
+            // bounded: a thread stuck inside the PCM plugin is left behind with the device and its buffers (leaked),
+            // so shutdown never hangs on it
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += 2;
+            while (!data->threadExited)
+                if (pthread_cond_timedwait(&data->exitCond, &data->pauseMutex, &until) != 0)
+                    break;
+            if (!data->threadExited)
+            {
+                pthread_mutex_unlock(&data->pauseMutex);
+                aSoloud->mBackendData = 0;
+                return;
+            }
+        }
         pthread_mutex_unlock(&data->pauseMutex);
         if (data->threadHandle)
         {
@@ -147,6 +183,7 @@ namespace SoLoud
             delete[] data->buffer;
         }
         pthread_cond_destroy(&data->pauseCond);
+        pthread_cond_destroy(&data->exitCond);
         pthread_mutex_destroy(&data->pauseMutex);
         delete data;
         aSoloud->mBackendData = 0;
@@ -163,6 +200,7 @@ namespace SoLoud
         data->soloud = aSoloud;
         pthread_mutex_init(&data->pauseMutex, 0);
         pthread_cond_init(&data->pauseCond, 0);
+        pthread_cond_init(&data->exitCond, 0);
 
         int rc;
         snd_pcm_t *handle;
@@ -199,6 +237,8 @@ namespace SoLoud
 
         snd_pcm_hw_params_get_rate(params, &val, &dir);
         aSamplerate = val;
+        data->periodMs = val ? (int)((unsigned long long)data->samples * 1000 / val) : 10;
+        if (data->periodMs < 1) data->periodMs = 1;
         snd_pcm_hw_params_get_channels(params, &val);
         data->channels = val;
 
