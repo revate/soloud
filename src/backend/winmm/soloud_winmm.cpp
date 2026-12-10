@@ -59,6 +59,11 @@ namespace SoLoud
         Soloud *soloud;
         int samples;
         Thread::ThreadHandle threadHandle;
+        // revate: Soloud::pause / resume. A paused device is stopped (waveOutPause) and its mixing thread parked
+        // on resumeEvent: no mixing, no buffer writes, no wakeups. All waveOut calls stay on the mixing thread, so
+        // pause / resume (the frame thread) only set a flag and an event and never wait behind the driver.
+        HANDLE resumeEvent;
+        volatile LONG paused;
         SoLoudWinMMData()
         {
             buffer.clear();
@@ -73,14 +78,51 @@ namespace SoLoud
             soloud = 0;
             samples = 0;
             threadHandle = 0;
+            resumeEvent = 0;
+            paused = 0;
         }
     };
+
+    static result winMMPause(Soloud *aSoloud)
+    {
+        SoLoudWinMMData *data = static_cast<SoLoudWinMMData*>(aSoloud->mBackendData);
+        if (0 == data || 0 == data->threadHandle)
+            return UNKNOWN_ERROR;
+        InterlockedExchange(&data->paused, 1);   // the thread sees it at its next buffer end (one buffer of time)
+        return 0;
+    }
+
+    static result winMMResume(Soloud *aSoloud)
+    {
+        SoLoudWinMMData *data = static_cast<SoLoudWinMMData*>(aSoloud->mBackendData);
+        if (0 == data || 0 == data->threadHandle)
+            return UNKNOWN_ERROR;
+        InterlockedExchange(&data->paused, 0);
+        SetEvent(data->resumeEvent);
+        return 0;
+    }
 
     static void winMMThread(LPVOID aParam)
     {
         SoLoudWinMMData *data = static_cast<SoLoudWinMMData*>(aParam);
         while (WAIT_OBJECT_0 != WaitForSingleObject(data->audioProcessingDoneEvent, 0)) 
         {
+            if (InterlockedCompareExchange(&data->paused, 0, 0))
+            {
+                // revate: quiet for a while, so the queued buffers hold silence: stopping and restarting them
+                // mid-buffer makes no click, and on resume they play out ahead of the newly mixed one exactly as
+                // they would have (no added latency). The flag is re-read after every wake, so a stale
+                // resumeEvent from a quick pause / resume / pause only costs one extra wait.
+                waveOutPause(data->waveOut);
+                HANDLE wake[2] = { data->resumeEvent, data->audioProcessingDoneEvent };
+                while (InterlockedCompareExchange(&data->paused, 0, 0))
+                {
+                    if (WAIT_OBJECT_0 != WaitForMultipleObjects(2, wake, FALSE, INFINITE))
+                        return;   // shutdown (the done event is auto-reset: it is consumed here) or a failed wait
+                }
+                waveOutRestart(data->waveOut);
+                continue;
+            }
             for (int i=0;i<BUFFER_COUNT;++i) 
             {
                 if (0 != (data->header[i].dwFlags & WHDR_INQUEUE)) 
@@ -116,7 +158,7 @@ namespace SoLoud
         {
             SetEvent(data->bufferEndEvent);
         }
-		if (data->threadHandle)
+		if (data->threadHandle)   // revate: a parked (paused) thread wakes on the done event too
 		{
 			Thread::wait(data->threadHandle);
 			Thread::release(data->threadHandle);
@@ -143,6 +185,10 @@ namespace SoLoud
         {
             CloseHandle(data->bufferEndEvent);
         }
+        if (data->resumeEvent)
+        {
+            CloseHandle(data->resumeEvent);
+        }
         delete data;
         aSoloud->mBackendData = 0;
     }
@@ -162,6 +208,12 @@ namespace SoLoud
         }
         data->audioProcessingDoneEvent = CreateEvent(0, FALSE, FALSE, 0);
         if (0 == data->audioProcessingDoneEvent)
+        {
+            winMMCleanup(aSoloud);
+            return UNKNOWN_ERROR;
+        }
+        data->resumeEvent = CreateEvent(0, FALSE, FALSE, 0);
+        if (0 == data->resumeEvent)
         {
             winMMCleanup(aSoloud);
             return UNKNOWN_ERROR;
@@ -201,6 +253,8 @@ namespace SoLoud
             winMMCleanup(aSoloud);
             return UNKNOWN_ERROR;
         }
+        aSoloud->mBackendPauseFunc = winMMPause;
+        aSoloud->mBackendResumeFunc = winMMResume;
         aSoloud->mBackendString = "WinMM";
         return 0;
     }
