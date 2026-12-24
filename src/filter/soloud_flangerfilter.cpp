@@ -44,6 +44,12 @@ namespace SoLoud
 	{
 		updateParams(aTime);
 
+		// GUARD(sound-fx-delay-cast): a NaN, zero, negative or huge delay left no buffer (modulo by zero) or a
+		// negative length; such a block passes through unfiltered.
+		float delaySamples = mParam[FlangerFilter::DELAY] * aSamplerate;
+		if (!(delaySamples > 0 && delaySamples < 16777216.0f) || aChannels == 0)
+			return;
+
 		if (mBufferLength < mParam[FlangerFilter::DELAY] * aSamplerate)
 		{
 			delete[] mBuffer;
@@ -67,6 +73,8 @@ namespace SoLoud
 			for (j = 0; j < aSamples; j++, abofs++)
 			{
 				int delay = (int)floor(maxsamples * (1 + cos(mIndex))) / 2;
+				if (delay < 0 || delay > maxsamples)
+					delay = 0; // a NaN frequency
 				mIndex += inc;
 				mBuffer[mbofs + mOffset % mBufferLength] = aBuffer[abofs];
 				float n = 0.5f * (aBuffer[abofs] + mBuffer[mbofs + (mBufferLength - delay + mOffset) % mBufferLength]);

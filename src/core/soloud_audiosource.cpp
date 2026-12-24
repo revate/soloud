@@ -156,8 +156,14 @@ namespace SoLoud
 
 	result AudioSourceInstance::seek(double aSeconds, float *mScratch, unsigned int mScratchSize)
 	{
+		// GUARD(sound-seek-cast): a NaN, infinite or negative position is refused, and the discard count is
+		// clamped as a double before the cast (a huge one became INT_MIN and getAudio wrote past the scratch).
+		if (!(aSeconds >= 0) || aSeconds > 1e300)
+			return INVALID_PARAMETER;
+		if (mScratch == 0 || mChannels == 0 || mScratchSize < mChannels)
+			return INVALID_PARAMETER;
 		double offset = aSeconds - mStreamPosition;
-		if (offset <= 0)
+		if (!(offset > 0))
 		{
 			if (rewind() != SO_NO_ERROR)
 			{
@@ -166,14 +172,21 @@ namespace SoLoud
 			}
 			offset = aSeconds;
 		}
-		int samples_to_discard = (int)floor(mSamplerate * offset);
+		double discard = floor(mSamplerate * offset);
+		if (!(discard > 0))
+			discard = 0;
+		if (discard > 2147483647.0)
+			discard = 2147483647.0;
+		int samples_to_discard = (int)discard;
 
-		while (samples_to_discard)
+		while (samples_to_discard > 0)
 		{
 			int samples = mScratchSize / mChannels;
 			if (samples > samples_to_discard)
 				samples = samples_to_discard;
-			getAudio(mScratch, samples, samples);
+			// the source has run out: stop instead of spinning through the rest of a far seek
+			if (getAudio(mScratch, samples, samples) == 0)
+				break;
 			samples_to_discard -= samples;
 		}
 		mStreamPosition = aSeconds;

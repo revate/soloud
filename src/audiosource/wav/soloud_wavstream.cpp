@@ -341,9 +341,16 @@ namespace SoLoud
 
 	result WavStreamInstance::seek(double aSeconds, float* mScratch, unsigned int mScratchSize)
 	{
-		if (mCodec.mOgg)
+		// GUARD(sound-seek-cast): a NaN, infinite or negative position is refused; the sample position is
+		// clamped to the file's length as a double before the cast.
+		if (!(aSeconds >= 0) || aSeconds > 1e300)
+			return INVALID_PARAMETER;
+		if (mParent->mFiletype == WAVSTREAM_OGG && mCodec.mOgg)
 		{
-			int pos = (int)floor(mBaseSamplerate * aSeconds);
+			double want = floor(mBaseSamplerate * aSeconds);
+			unsigned int pos = 0;
+			if (want > 0)
+				pos = (want < (double)mParent->mSampleCount) ? (unsigned int)want : mParent->mSampleCount;
 			stb_vorbis_seek(mCodec.mOgg, pos);
 			// Since the position that we just sought to might not be *exactly*
 			// the position we asked for, we're re-calculating the position just

@@ -42,6 +42,11 @@ namespace SoLoud
 	void EchoFilterInstance::filter(float *aBuffer, unsigned int aSamples, unsigned int aBufferSize, unsigned int aChannels, float aSamplerate, double aTime)
 	{
 		updateParams(aTime);
+		// GUARD(sound-fx-delay-cast): a NaN, zero, negative or huge delay became a zero or negative buffer
+		// length (divide by zero, writes outside mBuffer); such a block passes through unfiltered.
+		float delaySamples = mParam[EchoFilter::DELAY] * aSamplerate;
+		if (!(delaySamples > 0 && delaySamples < 16777216.0f) || aChannels == 0)
+			return;
 		if (mBuffer == 0)
 		{
 			// We only know channels and sample rate at this point.. not really optimal
