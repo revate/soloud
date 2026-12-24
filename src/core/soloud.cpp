@@ -1624,7 +1624,7 @@ namespace SoLoud
 				// avoid step overflow
 				// GUARD(sound-step-range): a step past one source block (or NaN, or negative) wrote no samples
 				// and the loop below never advanced: the mixer hung holding the audio mutex.
-				if (!(step > 0 && step <= SAMPLE_GRANULARITY))
+				if (!(step > 0 && step < SAMPLE_GRANULARITY))
 					step = 0;
 				unsigned int step_fixed = (int)floor(step * FIXPOINT_FRAC_MUL);
 				unsigned int outofs = 0;
@@ -1811,7 +1811,7 @@ namespace SoLoud
 				// Inaudible but needs ticking. Do minimal work (keep counters up to date and ask audiosource for data)
 				float step = voice->mSamplerate / aSamplerate;
 				// GUARD(sound-step-range): same range as the audible path above
-				if (!(step > 0 && step <= SAMPLE_GRANULARITY))
+				if (!(step > 0 && step < SAMPLE_GRANULARITY))
 					step = 0;
 				int step_fixed = (int)floor(step * FIXPOINT_FRAC_MUL);
 				unsigned int outofs = 0;
