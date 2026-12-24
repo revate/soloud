@@ -5291,6 +5291,12 @@ static drflac_bool32 drflac__read_subframe_header(drflac_bs* bs, drflac_subframe
         return DRFLAC_FALSE;
     }
 
+    /*
+    REVATE (upstream 589b5978, v0.12.43): the LPC order defaults to 0 so that non LPC and FIXED
+    subframes pass the block size check in drflac__decode_subframe().
+    */
+    pSubframe->lpcOrder = 0;
+
     type = (header & 0x7E) >> 1;
     if (type == 0) {
         pSubframe->subframeType = DRFLAC_SUBFRAME_CONSTANT;
@@ -5357,6 +5363,15 @@ static drflac_bool32 drflac__decode_subframe(drflac_bs* bs, drflac_frame* frame,
     subframeBitsPerSample -= pSubframe->wastedBitsPerSample;
 
     pSubframe->pSamplesS32 = pDecodedSamplesOut;
+
+    /*
+    REVATE GUARD(drflac-blocksize-below-lpc-order) (upstream 589b5978, v0.12.43): the output buffer
+    holds this frame's block size in samples, so a frame shorter than its warm-up samples (the LPC
+    order, up to 32) is refused instead of written past the end.
+    */
+    if (frame->header.blockSizeInPCMFrames < pSubframe->lpcOrder) {
+        return DRFLAC_FALSE;
+    }
 
     switch (pSubframe->subframeType)
     {
