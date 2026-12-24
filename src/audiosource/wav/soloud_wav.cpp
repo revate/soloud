@@ -309,7 +309,12 @@ namespace SoLoud
 		}
 
 		// REVATE (fuzz NOTE-C): cap decoded-sample allocation (~1 GB bound).
-		if ((drflac_uint64)samples * decoder->channels > 256ull * 1024 * 1024)
+		// REVATE (audit CLI3-1, 2026-12-24): the frame count is the STREAMINFO claim. A FLAC frame
+		// holds at most 65535 samples and takes 12 bytes or more (header, one constant subframe,
+		// CRC), so no real file has more than ~5500 frames per byte; refuse a claim above 8192 per
+		// file byte, so a 100-byte file cannot ask for a 1 GB buffer (loadwav / loadogg do the same).
+		if ((drflac_uint64)samples * decoder->channels > 256ull * 1024 * 1024
+			|| samples > 8192ull * aReader->length())
 		{
 			drflac_close(decoder);
 			return FILE_LOAD_FAILED;
